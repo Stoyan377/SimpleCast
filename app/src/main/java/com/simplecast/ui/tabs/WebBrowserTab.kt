@@ -394,9 +394,29 @@ fun WebBrowserTab(
                         settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
 
                         addJavascriptInterface(
-                            MediaSnifferJSBridge { jsUrl, jsTitle ->
-                                snifferClient.checkAndNotifyMedia(jsUrl, jsTitle)
-                            },
+                            MediaSnifferJSBridge(
+                                onVideoFound = { jsUrl, jsTitle, ua, ref ->
+                                    snifferClient.checkAndNotifyMedia(
+                                        url = jsUrl,
+                                        pageTitle = jsTitle,
+                                        forceAccept = true,
+                                        userAgent = ua,
+                                        referrer = ref
+                                    )
+                                },
+                                onCastDirect = { jsUrl, jsTitle, ua, ref ->
+                                    val media = snifferClient.buildSniffedMedia(
+                                        url = jsUrl,
+                                        pageTitle = jsTitle,
+                                        userAgent = ua,
+                                        referrer = ref
+                                    )
+                                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                        onMediaSniffed(media)
+                                        onCastWebMedia(media)
+                                    }
+                                }
+                            ),
                             "AndroidMediaSniffer"
                         )
 
@@ -408,6 +428,13 @@ fun WebBrowserTab(
                 update = { _ -> },
                 modifier = Modifier.fillMaxSize()
             )
+
+            DisposableEffect(Unit) {
+                onDispose {
+                    webViewInstance?.destroy()
+                    webViewInstance = null
+                }
+            }
 
             // Floating Media Sniffer Badge
             if (sniffedMediaList.isNotEmpty()) {
@@ -459,7 +486,7 @@ fun WebBrowserTab(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Tap the recommended stream to cast to LG TV",
+                            text = "Tap the recommended stream to cast to Smart TV",
                             style = MaterialTheme.typography.bodyMedium
                         )
                     }

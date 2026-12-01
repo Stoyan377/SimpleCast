@@ -162,7 +162,7 @@ fun DeviceDiscoveryBottomSheet(
                         )
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = if (isScanning) "Searching for LG TVs..." else "No DLNA devices found yet",
+                            text = if (isScanning) "Searching for Smart TVs..." else "No Smart TVs found yet",
                             style = MaterialTheme.typography.bodyLarge,
                             fontWeight = FontWeight.Medium
                         )

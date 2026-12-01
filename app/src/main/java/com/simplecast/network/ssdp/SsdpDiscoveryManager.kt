@@ -21,12 +21,17 @@ data class DlnaDevice(
     val manufacturer: String = "Unknown",
     val modelName: String = "Smart TV",
     val locationUrl: String,
-    val controlUrl: String,
+    val controlUrl: String = "",
     val ipAddress: String,
-    val iconUrl: String? = null
+    val iconUrl: String? = null,
+    val hasWebOsSsap: Boolean = false
 ) {
+    val hasDlna: Boolean
+        get() = controlUrl.isNotBlank()
+
     val isLgWebOs: Boolean
         get() {
+            if (hasWebOsSsap) return true
             val m = "$manufacturer $modelName $friendlyName".lowercase()
             return m.contains("lg") || m.contains("webos") || m.contains("netcast")
         }
@@ -58,49 +63,60 @@ class SsdpDiscoveryManager(private val context: Context) {
         val multicastLock = NetworkUtils.createMulticastLock(context)
         multicastLock?.acquire()
 
-        val devicesList = mutableMapOf<String, DlnaDevice>()
+        val devicesByIp = mutableMapOf<String, DlnaDevice>()
+        val seenLocations = mutableSetOf<String>()
 
         try {
-            val ssdpQuery = "M-SEARCH * HTTP/1.1\r\n" +
-                    "HOST: 239.255.255.250:1900\r\n" +
-                    "MAN: \"ssdp:discover\"\r\n" +
-                    "MX: 3\r\n" +
-                    "ST: urn:schemas-upnp-org:service:AVTransport:1\r\n\r\n"
-
-            val sendData = ssdpQuery.toByteArray()
-            val socket = DatagramSocket()
-            socket.soTimeout = 1000
+            val socket = DatagramSocket().apply {
+                reuseAddress = true
+                soTimeout = 1000
+            }
 
             val group = InetAddress.getByName("239.255.255.250")
-            val sendPacket = DatagramPacket(sendData, sendData.size, group, 1900)
-            socket.send(sendPacket)
+            val searchTargets = listOf(
+                "urn:schemas-upnp-org:service:AVTransport:1",
+                "urn:schemas-upnp-org:device:MediaRenderer:1",
+                "urn:lge-com:service:webos-second-screen:1"
+            )
 
-            // Also search for general MediaRenderer devices
-            val secondaryQuery = "M-SEARCH * HTTP/1.1\r\n" +
-                    "HOST: 239.255.255.250:1900\r\n" +
-                    "MAN: \"ssdp:discover\"\r\n" +
-                    "MX: 3\r\n" +
-                    "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n"
-            val secondaryData = secondaryQuery.toByteArray()
-            socket.send(DatagramPacket(secondaryData, secondaryData.size, group, 1900))
+            for (st in searchTargets) {
+                val query = "M-SEARCH * HTTP/1.1\r\n" +
+                        "HOST: 239.255.255.250:1900\r\n" +
+                        "MAN: \"ssdp:discover\"\r\n" +
+                        "MX: 3\r\n" +
+                        "ST: $st\r\n\r\n"
+                val data = query.toByteArray(Charsets.UTF_8)
+                socket.send(DatagramPacket(data, data.size, group, 1900))
+            }
 
             val startTime = System.currentTimeMillis()
-            val receiveData = ByteArray(2048)
+            val receiveData = ByteArray(4096)
 
             while (System.currentTimeMillis() - startTime < timeoutMs) {
                 try {
                     val receivePacket = DatagramPacket(receiveData, receiveData.size)
                     socket.receive(receivePacket)
 
-                    val response = String(receivePacket.data, 0, receivePacket.length)
+                    val response = String(receivePacket.data, 0, receivePacket.length, Charsets.UTF_8)
                     val headers = parseHeaders(response)
-                    val location = headers["LOCATION"] ?: headers["location"]
+                    val location = headers["LOCATION"]
+                    val stHeader = (headers["ST"] ?: headers["NT"] ?: "").lowercase()
+                    val serverHeader = (headers["SERVER"] ?: "").lowercase()
+                    val isWebOsHint = stHeader.contains("webos-second-screen") ||
+                        stHeader.contains("lge-com") ||
+                        serverHeader.contains("webos")
 
-                    if (!location.isNullOrEmpty() && !devicesList.containsKey(location)) {
-                        val device = parseDeviceXml(location)
+                    if (!location.isNullOrEmpty() && seenLocations.add(location)) {
+                        val device = parseDeviceXml(location, isWebOsHint)
                         if (device != null) {
-                            devicesList[location] = device
-                            _discoveredDevices.value = devicesList.values.toList()
+                            val existing = devicesByIp[device.ipAddress]
+                            val merged = if (existing == null) {
+                                device
+                            } else {
+                                mergeDevices(existing, device)
+                            }
+                            devicesByIp[device.ipAddress] = merged
+                            _discoveredDevices.value = devicesByIp.values.toList()
                         }
                     }
                 } catch (e: Exception) {
@@ -134,7 +150,33 @@ class SsdpDiscoveryManager(private val context: Context) {
         return headers
     }
 
-    private fun parseDeviceXml(xmlLocation: String): DlnaDevice? {
+    private fun mergeDevices(existing: DlnaDevice, incoming: DlnaDevice): DlnaDevice {
+        val controlUrl = existing.controlUrl.ifBlank { incoming.controlUrl }
+        val friendlyName = if (existing.friendlyName != "Smart TV" && existing.friendlyName != "LG TV") {
+            existing.friendlyName
+        } else {
+            incoming.friendlyName
+        }
+        val manufacturer = if (existing.manufacturer != "Unknown") {
+            existing.manufacturer
+        } else {
+            incoming.manufacturer
+        }
+        val modelName = if (existing.modelName != "Smart TV" && existing.modelName != "webOS TV") {
+            existing.modelName
+        } else {
+            incoming.modelName
+        }
+        return existing.copy(
+            friendlyName = friendlyName,
+            manufacturer = manufacturer,
+            modelName = modelName,
+            controlUrl = controlUrl,
+            hasWebOsSsap = existing.hasWebOsSsap || incoming.hasWebOsSsap
+        )
+    }
+
+    private fun parseDeviceXml(xmlLocation: String, isWebOsHint: Boolean = false): DlnaDevice? {
         return try {
             val url = URL(xmlLocation)
             val connection = url.openConnection()
@@ -147,19 +189,28 @@ class SsdpDiscoveryManager(private val context: Context) {
 
             doc.documentElement.normalize()
 
-            val friendlyName = doc.getElementsByTagName("friendlyName").item(0)?.textContent ?: "LG TV"
-            val manufacturer = doc.getElementsByTagName("manufacturer").item(0)?.textContent ?: "LG Electronics"
-            val modelName = doc.getElementsByTagName("modelName").item(0)?.textContent ?: "webOS TV"
+            val friendlyName = doc.getElementsByTagName("friendlyName").item(0)?.textContent?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: "Smart TV"
+            val manufacturer = doc.getElementsByTagName("manufacturer").item(0)?.textContent?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: "Unknown"
+            val modelName = doc.getElementsByTagName("modelName").item(0)?.textContent?.trim()
+                ?.takeIf { it.isNotEmpty() } ?: "Smart TV"
             val udn = doc.getElementsByTagName("UDN").item(0)?.textContent ?: xmlLocation
 
             var controlUrl: String? = null
+            var hasWebOsService = isWebOsHint
 
-            // Find AVTransport service controlURL
+            // Inspect all UPnP services for AVTransport and LG webOS Second Screen
             val serviceList = doc.getElementsByTagName("service")
             for (i in 0 until serviceList.length) {
-                val serviceNode = serviceList.item(i)
-                val serviceType = (serviceNode as? org.w3c.dom.Element)?.getElementsByTagName("serviceType")?.item(0)?.textContent
-                if (serviceType != null && serviceType.contains("AVTransport")) {
+                val serviceNode = serviceList.item(i) as? org.w3c.dom.Element ?: continue
+                val serviceType = serviceNode.getElementsByTagName("serviceType").item(0)?.textContent ?: continue
+                if (serviceType.contains("webos-second-screen", ignoreCase = true) ||
+                    serviceType.contains("lge-com", ignoreCase = true)
+                ) {
+                    hasWebOsService = true
+                }
+                if (controlUrl == null && serviceType.contains("AVTransport")) {
                     val relativeControlUrl = serviceNode.getElementsByTagName("controlURL").item(0)?.textContent
                     if (!relativeControlUrl.isNullOrEmpty()) {
                         controlUrl = if (relativeControlUrl.startsWith("http")) {
@@ -168,20 +219,25 @@ class SsdpDiscoveryManager(private val context: Context) {
                             val baseUrl = "${url.protocol}://${url.host}:${if (url.port != -1) url.port else url.defaultPort}"
                             if (relativeControlUrl.startsWith("/")) baseUrl + relativeControlUrl else "$baseUrl/$relativeControlUrl"
                         }
-                        break
                     }
                 }
             }
 
-            if (controlUrl != null) {
+            val metaLower = "$friendlyName $manufacturer $modelName".lowercase()
+            if (metaLower.contains("lg") || metaLower.contains("webos")) {
+                hasWebOsService = true
+            }
+
+            if (controlUrl != null || hasWebOsService) {
                 DlnaDevice(
                     usn = udn,
                     friendlyName = friendlyName,
                     manufacturer = manufacturer,
                     modelName = modelName,
                     locationUrl = xmlLocation,
-                    controlUrl = controlUrl,
-                    ipAddress = url.host
+                    controlUrl = controlUrl ?: "",
+                    ipAddress = url.host,
+                    hasWebOsSsap = hasWebOsService
                 )
             } else null
 

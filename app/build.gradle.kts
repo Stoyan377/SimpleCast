@@ -81,6 +81,9 @@ dependencies {
     // Embedded HTTP Server for Local Gallery Streaming
     implementation("org.nanohttpd:nanohttpd:2.3.1")
 
+    // OkHttp for LG webOS SSAP WebSocket (wss://:3001 & ws://:3000)
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
     // MediaRouter for Cast / Miracast System Display discovery
     implementation("androidx.mediarouter:mediarouter:1.7.0")
 

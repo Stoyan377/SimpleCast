@@ -11,6 +11,7 @@ import com.simplecast.network.server.LocalHttpServer
 import com.simplecast.network.ssdp.DlnaDevice
 import com.simplecast.network.ssdp.SsdpDiscoveryManager
 import com.simplecast.network.utils.NetworkUtils
+import com.simplecast.network.webos.WebOsSsapClient
 import com.simplecast.media.VideoRotationTranscoder
 import com.simplecast.service.MediaPlaybackService
 import com.simplecast.web.SniffedMedia
@@ -21,17 +22,24 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+enum class CastTransport {
+    DLNA,
+    WEBOS_SSAP
+}
+
 data class PlaybackState(
     val isPlaying: Boolean = false,
     val mediaTitle: String = "",
     val mediaUrl: String = "",
-    val mediaType: MediaType = MediaType.VIDEO
+    val mediaType: MediaType = MediaType.VIDEO,
+    val transport: CastTransport = CastTransport.DLNA
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val ssdpManager = SsdpDiscoveryManager(application)
     private val dlnaController = DlnaController()
+    private val webOsSsapClient = WebOsSsapClient(application)
     private val httpServer = LocalHttpServer(application, port = 8080)
 
     val discoveredDevices: StateFlow<List<DlnaDevice>> = ssdpManager.discoveredDevices
@@ -78,9 +86,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun disconnectDevice() {
         val device = _selectedDevice.value
         viewModelScope.launch {
-            if (device != null) {
+            if (device != null && device.hasDlna) {
                 dlnaController.stop(device.controlUrl)
             }
+            httpServer.setTvPlayerCommand("stop")
+            webOsSsapClient.disconnect()
             _selectedDevice.value = null
             _playbackState.value = PlaybackState()
             httpServer.clearMedia()
@@ -162,23 +172,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             httpServer.registerMedia(mediaId, finalUri)
             val localStreamUrl = "http://$ip:8080/media/$mediaId"
 
-            val success = castUrl(
-                device, localStreamUrl, title, mediaType, inferredMime,
-                resolution = resolution
-            )
+            val dlnaSuccess = if (device.hasDlna) {
+                castUrl(
+                    device, localStreamUrl, title, mediaType, inferredMime,
+                    resolution = resolution
+                )
+            } else false
 
-            if (success) {
+            if (dlnaSuccess) {
                 dlnaController.play(device.controlUrl)
                 _playbackState.value = PlaybackState(
                     isPlaying = true,
                     mediaTitle = title,
                     mediaUrl = localStreamUrl,
-                    mediaType = mediaType
+                    mediaType = mediaType,
+                    transport = CastTransport.DLNA
                 )
                 MediaPlaybackService.startService(getApplication(), title)
-            } else {
-                showToast("Failed to send media to TV")
+                return@launch
             }
+
+            // Fallback to LG webOS SSAP when DLNA is unavailable or rejected (newer webOS TVs)
+            if (device.isLgWebOs) {
+                val ssapSuccess = if (!isVideo) {
+                    val viewerOk = webOsSsapClient.openMediaViewer(
+                        ipAddress = device.ipAddress,
+                        mediaUrl = localStreamUrl,
+                        title = title,
+                        mimeType = inferredMime,
+                        onPairingPrompt = { showToast("Accept the connection prompt on your LG TV") }
+                    )
+                    if (viewerOk) {
+                        true
+                    } else {
+                        val sid = httpServer.setTvPlayerStream(localStreamUrl, title, "image")
+                        webOsSsapClient.launchBrowser(
+                            ipAddress = device.ipAddress,
+                            targetUrl = "http://$ip:8080/tvplayer?sid=$sid",
+                            onPairingPrompt = { showToast("Accept the connection prompt on your LG TV") }
+                        )
+                    }
+                } else {
+                    val sid = httpServer.setTvPlayerStream(localStreamUrl, title, "video")
+                    webOsSsapClient.launchBrowser(
+                        ipAddress = device.ipAddress,
+                        targetUrl = "http://$ip:8080/tvplayer?sid=$sid",
+                        onPairingPrompt = { showToast("Accept the connection prompt on your LG TV") }
+                    )
+                }
+
+                if (ssapSuccess) {
+                    _playbackState.value = PlaybackState(
+                        isPlaying = true,
+                        mediaTitle = title,
+                        mediaUrl = localStreamUrl,
+                        mediaType = mediaType,
+                        transport = CastTransport.WEBOS_SSAP
+                    )
+                    MediaPlaybackService.startService(getApplication(), title)
+                    return@launch
+                }
+            }
+
+            showToast("Failed to send media to TV")
         }
     }
 
@@ -198,39 +254,87 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             showToast("Casting to ${device.friendlyName}...")
 
-            // First stop any existing playback
-            dlnaController.stop(device.controlUrl)
+            // First stop any existing DLNA playback if supported
+            if (device.hasDlna) {
+                dlnaController.stop(device.controlUrl)
+            }
 
-            val isHls = sniffedMedia.url.lowercase().contains(".m3u8") ||
+            val lowerUrl = sniffedMedia.url.lowercase()
+            val isHls = lowerUrl.contains(".m3u8") ||
                         sniffedMedia.mimeType.contains("mpegURL", ignoreCase = true) ||
                         sniffedMedia.mimeType.contains("m3u8", ignoreCase = true)
-            val isTs = sniffedMedia.url.lowercase().contains(".ts") ||
+            val isTs = lowerUrl.contains(".ts") ||
                        sniffedMedia.mimeType.contains("mp2t", ignoreCase = true) ||
                        sniffedMedia.mimeType.contains("mpeg-ts", ignoreCase = true)
+            val isDirectMp4 = !isHls && (lowerUrl.contains(".mp4") || lowerUrl.contains(".webm"))
 
             // Proxy the web stream through our local HTTP server with explicit extension
             // (stream.m3u8 / video.mp4 / stream.ts) so Android TV media framework detects format accurately
             val encodedUrl = java.net.URLEncoder.encode(sniffedMedia.url, "UTF-8")
             val proxyFileName = when {
-                isHls -> "stream.m3u8"
+                isDirectMp4 -> "video.mp4"
                 isTs -> "stream.ts"
-                else -> "video.mp4"
+                isHls -> "stream.m3u8"
+                else -> "stream.m3u8"
             }
             var proxyUrl = "http://$ip:8080/proxy/$proxyFileName?url=$encodedUrl"
 
-            // Attach cookies if captured
+            // Attach cookies, User-Agent, and Referer if captured
             if (!sniffedMedia.cookies.isNullOrEmpty()) {
                 val encodedCookies = java.net.URLEncoder.encode(sniffedMedia.cookies, "UTF-8")
                 proxyUrl += "&cookie=$encodedCookies"
             }
+            if (!sniffedMedia.userAgent.isNullOrEmpty()) {
+                val encodedUa = java.net.URLEncoder.encode(sniffedMedia.userAgent, "UTF-8")
+                proxyUrl += "&ua=$encodedUa"
+            }
+            if (!sniffedMedia.referrer.isNullOrEmpty()) {
+                val encodedRef = java.net.URLEncoder.encode(sniffedMedia.referrer, "UTF-8")
+                proxyUrl += "&ref=$encodedRef"
+            }
 
-            // Normalize the mime the proxy actually serves
+            // For LG webOS TVs (especially newer webOS 6 / 22 / 23 / 24 / 25+):
+            // DLNA AVTransport frequently rejects live .m3u8 IPTV streams or isn't exposed.
+            // Launch our local HLS.js TV Player in LG's webOS Browser via SSAP (wss://:3001 / ws://:3000).
+            if (device.isLgWebOs) {
+                val tvType = if (isDirectMp4) "video" else "hls"
+                val sid = httpServer.setTvPlayerStream(proxyUrl, sniffedMedia.title, tvType)
+                val tvPlayerUrl = "http://$ip:8080/tvplayer?sid=$sid"
+
+                val ssapSuccess = webOsSsapClient.launchBrowser(
+                    ipAddress = device.ipAddress,
+                    targetUrl = tvPlayerUrl,
+                    onPairingPrompt = {
+                        showToast("Accept the connection prompt on your LG TV screen")
+                    }
+                )
+                if (ssapSuccess) {
+                    _playbackState.value = PlaybackState(
+                        isPlaying = true,
+                        mediaTitle = sniffedMedia.title,
+                        mediaUrl = proxyUrl,
+                        mediaType = MediaType.VIDEO,
+                        transport = CastTransport.WEBOS_SSAP
+                    )
+                    showToast("Playing on ${device.friendlyName}")
+                    MediaPlaybackService.startService(getApplication(), sniffedMedia.title)
+                    return@launch
+                }
+            }
+
+            if (!device.hasDlna) {
+                showToast("Could not connect to ${device.friendlyName}")
+                return@launch
+            }
+
+            // Normalize the mime the proxy actually serves for DLNA renderers
             val dlnaMime = when {
-                isHls -> "application/x-mpegURL"
+                isDirectMp4 -> "video/mp4"
+                isTs -> "video/vnd.dlna.mpeg-tts"
                 sniffedMedia.mimeType.contains("dash", ignoreCase = true) ||
                 sniffedMedia.mimeType.contains("mpd", ignoreCase = true) ->
                     "application/dash+xml"
-                isTs -> "video/vnd.dlna.mpeg-tts"
+                isHls -> "application/x-mpegURL"
                 else -> sniffedMedia.mimeType
             }
 
@@ -248,7 +352,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         isPlaying = true,
                         mediaTitle = sniffedMedia.title,
                         mediaUrl = proxyUrl,
-                        mediaType = MediaType.VIDEO
+                        mediaType = MediaType.VIDEO,
+                        transport = CastTransport.DLNA
                     )
                     showToast("Playing on ${device.friendlyName}")
                     MediaPlaybackService.startService(getApplication(), sniffedMedia.title)
@@ -366,14 +471,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val currentState = playbackState.value
 
         viewModelScope.launch {
-            if (currentState.isPlaying) {
-                if (dlnaController.pause(device.controlUrl)) {
+            if (currentState.transport == CastTransport.WEBOS_SSAP) {
+                if (currentState.isPlaying) {
+                    httpServer.setTvPlayerCommand("pause")
+                    webOsSsapClient.mediaPause(device.ipAddress)
                     _playbackState.value = currentState.copy(isPlaying = false)
-                }
-            } else {
-                if (dlnaController.play(device.controlUrl)) {
+                } else {
+                    httpServer.setTvPlayerCommand("play")
+                    webOsSsapClient.mediaPlay(device.ipAddress)
                     _playbackState.value = currentState.copy(isPlaying = true)
                     MediaPlaybackService.startService(getApplication(), currentState.mediaTitle)
+                }
+            } else if (device.hasDlna) {
+                if (currentState.isPlaying) {
+                    if (dlnaController.pause(device.controlUrl)) {
+                        _playbackState.value = currentState.copy(isPlaying = false)
+                    }
+                } else {
+                    if (dlnaController.play(device.controlUrl)) {
+                        _playbackState.value = currentState.copy(isPlaying = true)
+                        MediaPlaybackService.startService(getApplication(), currentState.mediaTitle)
+                    }
                 }
             }
         }
@@ -381,20 +499,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopPlayback() {
         val device = selectedDevice.value ?: return
+        val currentState = playbackState.value
         viewModelScope.launch {
-            if (dlnaController.stop(device.controlUrl)) {
+            if (currentState.transport == CastTransport.WEBOS_SSAP) {
+                httpServer.setTvPlayerCommand("stop")
+                webOsSsapClient.mediaStop(device.ipAddress)
                 _playbackState.value = PlaybackState()
                 MediaPlaybackService.stopService(getApplication())
+            } else if (device.hasDlna) {
+                if (dlnaController.stop(device.controlUrl)) {
+                    _playbackState.value = PlaybackState()
+                    MediaPlaybackService.stopService(getApplication())
+                }
             }
         }
     }
 
     fun onMediaSniffed(media: SniffedMedia) {
         val currentList = _sniffedMediaList.value.toMutableList()
-        if (currentList.none { it.url == media.url }) {
-            currentList.add(0, media)
-            _sniffedMediaList.value = currentList
-        }
+        currentList.removeAll { it.url == media.url }
+        currentList.add(0, media)
+        _sniffedMediaList.value = currentList
     }
 
     fun clearSniffedMedia() {
@@ -410,6 +535,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        webOsSsapClient.disconnect()
         httpServer.stop()
     }
 }

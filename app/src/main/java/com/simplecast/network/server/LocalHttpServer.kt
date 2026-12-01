@@ -14,6 +14,35 @@ class LocalHttpServer(
 
     private val mediaMap = java.util.concurrent.ConcurrentHashMap<String, Uri>()
 
+    @Volatile
+    private var tvPlayerSid: Long = 0L
+
+    @Volatile
+    private var tvPlayerSrc: String = ""
+
+    @Volatile
+    private var tvPlayerTitle: String = ""
+
+    @Volatile
+    private var tvPlayerMediaType: String = "hls" // "hls", "video", "image"
+
+    @Volatile
+    private var tvPlayerCommand: String = "play" // "play", "pause", "stop"
+
+    fun setTvPlayerStream(src: String, title: String, mediaType: String = "hls"): Long {
+        val nextSid = tvPlayerSid + 1L
+        tvPlayerSrc = src
+        tvPlayerTitle = title
+        tvPlayerMediaType = mediaType
+        tvPlayerCommand = "play"
+        tvPlayerSid = nextSid
+        return nextSid
+    }
+
+    fun setTvPlayerCommand(command: String) {
+        tvPlayerCommand = command
+    }
+
     fun registerMedia(id: String, uri: Uri) {
         mediaMap[id] = uri
     }
@@ -23,11 +52,35 @@ class LocalHttpServer(
     }
 
     override fun serve(session: IHTTPSession): Response {
+        if (session.method == Method.OPTIONS) {
+            return newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "").apply {
+                addHeader("Access-Control-Allow-Origin", "*")
+                addHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+                addHeader("Access-Control-Allow-Headers", "*")
+            }
+        }
+
         val uri = session.uri
 
         // IPTV Web Portal endpoint
         if (uri.startsWith("/iptv")) {
-            return serveIptvPortal()
+            val forceRefresh = (session.queryParameterString ?: "").contains("refresh=1")
+            return serveIptvPortal(forceRefresh)
+        }
+
+        // Bundled HLS.js asset for LG webOS TV player
+        if (uri == "/assets/hls.min.js") {
+            return serveAssetJs("hls.min.js")
+        }
+
+        // TV Player live state endpoint (for channel switch & play/pause/stop sync)
+        if (uri == "/tvplayer/state") {
+            return serveTvPlayerState()
+        }
+
+        // TV Player page (used on newer LG webOS TVs via com.webos.app.browser)
+        if (uri.startsWith("/tvplayer")) {
+            return serveTvPlayer(session)
         }
 
         // Reverse proxy endpoint for web streams
@@ -192,25 +245,36 @@ class LocalHttpServer(
      * - /proxy/video.mp4?url=<encoded_url>
      * - /proxy/<encoded_url>
      */
+    private fun parseQueryParams(queryString: String?): Map<String, String> {
+        val map = mutableMapOf<String, String>()
+        if (queryString.isNullOrBlank()) return map
+        for (pair in queryString.split("&")) {
+            val idx = pair.indexOf('=')
+            if (idx > 0) {
+                val key = pair.substring(0, idx)
+                val rawVal = pair.substring(idx + 1)
+                val decoded = try {
+                    java.net.URLDecoder.decode(rawVal, "UTF-8")
+                } catch (_: Exception) {
+                    rawVal
+                }
+                map[key] = decoded
+            }
+        }
+        return map
+    }
+
     private fun serveProxy(session: IHTTPSession): Response {
         return try {
             val fullUri = session.uri.substringAfter("/proxy/")
-            val queryString = session.queryParameterString ?: ""
+            val params = parseQueryParams(session.queryParameterString)
 
-            var queryCookie: String? = null
-            if (queryString.contains("cookie=")) {
-                val cookieVal = queryString.substringAfter("cookie=").substringBefore("&")
-                queryCookie = java.net.URLDecoder.decode(cookieVal, "UTF-8")
-            }
+            val queryCookie = params["cookie"]?.takeIf { it.isNotBlank() }
+            val queryUa = params["ua"]?.takeIf { it.isNotBlank() }
+            val queryRef = params["ref"]?.takeIf { it.isNotBlank() }
 
-            var remoteUrl = ""
-            if (queryString.contains("url=")) {
-                val urlParam = queryString.substringAfter("url=").substringBefore("&")
-                remoteUrl = java.net.URLDecoder.decode(urlParam, "UTF-8")
-            } else {
-                val rawUrl = fullUri.substringBefore("?")
-                remoteUrl = java.net.URLDecoder.decode(rawUrl, "UTF-8")
-            }
+            val remoteUrl = params["url"]?.takeIf { it.isNotBlank() }
+                ?: java.net.URLDecoder.decode(fullUri.substringBefore("?"), "UTF-8")
 
             if (remoteUrl.isBlank()) {
                 return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "No URL provided")
@@ -221,8 +285,11 @@ class LocalHttpServer(
             conn.readTimeout = 30000
             conn.instanceFollowRedirects = true
 
-            // Set browser User-Agent
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+            // Set browser User-Agent (respect channel-specific #EXTVLCOPT UA if supplied)
+            conn.setRequestProperty(
+                "User-Agent",
+                queryUa ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
             conn.setRequestProperty("Accept", "*/*")
             conn.setRequestProperty("Accept-Encoding", "identity") // No compression - stream as-is
 
@@ -233,14 +300,14 @@ class LocalHttpServer(
             }
 
             // Forward Referer if present
-            val referer = session.headers["x-proxy-referer"] ?: session.headers["referer"]
+            val referer = queryRef ?: session.headers["x-proxy-referer"] ?: session.headers["referer"]
             if (!referer.isNullOrEmpty()) {
                 conn.setRequestProperty("Referer", referer)
             } else {
                 try {
                     val uriObj = URL(remoteUrl)
                     conn.setRequestProperty("Referer", "${uriObj.protocol}://${uriObj.host}/")
-                } catch (e: Exception) {}
+                } catch (_: Exception) {}
             }
 
             // Forward Range header if the TV requests it
@@ -250,22 +317,49 @@ class LocalHttpServer(
             }
 
             val responseCode = conn.responseCode
-            val contentType = conn.contentType ?: guessContentType(remoteUrl)
+            if (responseCode >= 400) {
+                conn.disconnect()
+                val errStatus = Response.Status.lookup(responseCode) ?: Response.Status.INTERNAL_ERROR
+                return newFixedLengthResponse(errStatus, MIME_PLAINTEXT, "Upstream HTTP $responseCode")
+            }
+
+            val finalUrl = conn.url?.toString() ?: remoteUrl
+            val contentType = conn.contentType ?: guessContentType(finalUrl)
             val contentLength = conn.contentLengthLong
 
-            val isM3u8 = remoteUrl.lowercase().contains(".m3u8") ||
-                         session.uri.lowercase().contains(".m3u8") ||
-                         contentType.contains("mpegURL", ignoreCase = true) ||
-                         contentType.contains("x-mpegurl", ignoreCase = true)
+            val headerSaysM3u8 = finalUrl.lowercase().contains(".m3u8") ||
+                remoteUrl.lowercase().contains(".m3u8") ||
+                session.uri.lowercase().contains(".m3u8") ||
+                contentType.contains("mpegURL", ignoreCase = true) ||
+                contentType.contains("x-mpegurl", ignoreCase = true)
+
+            val rawStream = conn.inputStream
+            var isM3u8 = headerSaysM3u8
+            var streamToRead: InputStream = rawStream
+
+            // Sniff #EXTM3U header even when stream URL has no .m3u8 extension
+            if (!isM3u8 && !contentType.startsWith("video/mp4", ignoreCase = true) && !contentType.startsWith("video/mp2t", ignoreCase = true)) {
+                val pushback = java.io.PushbackInputStream(rawStream, 32)
+                val probe = ByteArray(32)
+                val readCount = pushback.read(probe, 0, probe.size)
+                if (readCount > 0) {
+                    val prefix = String(probe, 0, readCount, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                    if (prefix.startsWith("#EXTM3U")) {
+                        isM3u8 = true
+                    }
+                    pushback.unread(probe, 0, readCount)
+                }
+                streamToRead = pushback
+            }
 
             if (isM3u8) {
                 // For HLS manifests: rewrite segment URLs to also proxy through us with proper extensions
-                val manifestText = conn.inputStream.bufferedReader().readText()
+                val manifestText = streamToRead.bufferedReader(Charsets.UTF_8).readText()
                 conn.disconnect()
 
-                val baseUrl = remoteUrl.substringBeforeLast("/") + "/"
+                val baseUrl = finalUrl.substringBeforeLast("/") + "/"
                 val localIp = getLocalIpForProxy()
-                val rewrittenManifest = rewriteM3u8(manifestText, baseUrl, localIp)
+                val rewrittenManifest = rewriteM3u8(manifestText, baseUrl, localIp, queryCookie, queryUa, queryRef)
                 val manifestBytes = rewrittenManifest.toByteArray(Charsets.UTF_8)
 
                 val response = newFixedLengthResponse(
@@ -278,13 +372,12 @@ class LocalHttpServer(
                 response
             } else {
                 // For video segments / direct files: stream through
-                val inputStream = conn.inputStream
                 val status = if (responseCode == 206) Response.Status.PARTIAL_CONTENT else Response.Status.OK
 
                 val response = newFixedLengthResponse(
                     status,
                     contentType,
-                    inputStream,
+                    streamToRead,
                     if (contentLength > 0) contentLength else -1L
                 )
 
@@ -315,9 +408,22 @@ class LocalHttpServer(
     /**
      * Rewrite HLS manifest URLs so that relative & absolute URLs all go through our proxy.
      */
-    private fun rewriteM3u8(manifest: String, baseUrl: String, localIp: String): String {
+    private fun rewriteM3u8(
+        manifest: String,
+        baseUrl: String,
+        localIp: String,
+        cookie: String? = null,
+        ua: String? = null,
+        ref: String? = null
+    ): String {
         val lines = manifest.lines()
         val sb = StringBuilder()
+
+        val extraQuery = buildString {
+            if (!cookie.isNullOrEmpty()) append("&cookie=").append(java.net.URLEncoder.encode(cookie, "UTF-8"))
+            if (!ua.isNullOrEmpty()) append("&ua=").append(java.net.URLEncoder.encode(ua, "UTF-8"))
+            if (!ref.isNullOrEmpty()) append("&ref=").append(java.net.URLEncoder.encode(ref, "UTF-8"))
+        }
 
         for (line in lines) {
             val trimmed = line.trim()
@@ -328,7 +434,7 @@ class LocalHttpServer(
                         val fullUrl = resolveUrl(innerUrl, baseUrl)
                         val encoded = java.net.URLEncoder.encode(fullUrl, "UTF-8")
                         val ext = if (fullUrl.lowercase().contains(".m3u8")) "playlist.m3u8" else "segment.ts"
-                        "URI=\"http://$localIp:8080/proxy/$ext?url=$encoded\""
+                        "URI=\"http://$localIp:8080/proxy/$ext?url=$encoded$extraQuery\""
                     }
                     sb.appendLine(rewritten)
                 } else {
@@ -338,7 +444,7 @@ class LocalHttpServer(
                 val fullUrl = resolveUrl(trimmed, baseUrl)
                 val encoded = java.net.URLEncoder.encode(fullUrl, "UTF-8")
                 val ext = if (fullUrl.lowercase().contains(".m3u8")) "playlist.m3u8" else "segment.ts"
-                sb.appendLine("http://$localIp:8080/proxy/$ext?url=$encoded")
+                sb.appendLine("http://$localIp:8080/proxy/$ext?url=$encoded$extraQuery")
             }
         }
 
@@ -386,62 +492,92 @@ class LocalHttpServer(
         response.addHeader("Server", "Linux/2.6.0 UPnP/1.0 DLNADOC/1.50 SimpleCast/1.0")
         response.addHeader("Connection", "keep-alive")
         response.addHeader("Access-Control-Allow-Origin", "*")
+        response.addHeader("Access-Control-Allow-Headers", "*")
     }
 
     private fun getLocalIpForProxy(): String {
-        return try {
-            val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
-            while (interfaces.hasMoreElements()) {
-                val iface = interfaces.nextElement()
-                val addrs = iface.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (!addr.isLoopbackAddress && addr is java.net.Inet4Address) {
-                        return addr.hostAddress ?: "127.0.0.1"
-                    }
-                }
-            }
-            "127.0.0.1"
-        } catch (e: Exception) {
-            "127.0.0.1"
-        }
+        return com.simplecast.network.utils.NetworkUtils.getLocalIpAddress(context) ?: "127.0.0.1"
     }
+
+    private data class IptvItem(
+        val title: String,
+        val url: String,
+        val group: String,
+        val ua: String = "",
+        val ref: String = ""
+    )
 
     private var cachedIptvHtml: String? = null
     private var lastIptvFetchTime: Long = 0
 
-    private fun serveIptvPortal(): Response {
+    private fun extractExtInfTitle(line: String): String {
+        // Skip #EXTINF:<duration> and quoted key="value" attributes before the channel title comma
+        val match = Regex("""^#EXTINF:[^,"]*(?:"[^"]*"[^,"]*)*,\s*(.*)$""").find(line)
+        return match?.groupValues?.getOrNull(1)?.trim().orEmpty()
+    }
+
+    private fun serveIptvPortal(forceRefresh: Boolean = false): Response {
         val currentTime = System.currentTimeMillis()
-        if (cachedIptvHtml == null || (currentTime - lastIptvFetchTime) > 15 * 60 * 1000L) {
+        if (forceRefresh || cachedIptvHtml == null || (currentTime - lastIptvFetchTime) > 15 * 60 * 1000L) {
             try {
-                val url = URL("https://raw.githubusercontent.com/slava-67/TV/refs/heads/IPTV/avto-full.m3u")
+                val url = URL("https://iptv.org.ua/iptv/avto-full.m3u")
                 val conn = url.openConnection() as HttpURLConnection
                 conn.connectTimeout = 15000
-                conn.readTimeout = 20000
+                conn.readTimeout = 25000
                 conn.instanceFollowRedirects = true
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13)")
+                conn.setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                )
+                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    conn.disconnect()
+                    throw java.io.IOException("HTTP $code from iptv.org.ua")
+                }
 
                 val lines = conn.inputStream.bufferedReader(Charsets.UTF_8).readLines()
                 conn.disconnect()
 
-                val itemsList = ArrayList<Triple<String, String, String>>()
+                val itemsList = ArrayList<IptvItem>()
                 var currentTitle = ""
                 var currentGroup = "General"
+                var currentUa = ""
+                var currentRef = ""
 
                 for (line in lines) {
                     val trimmed = line.trim()
+                    if (trimmed.isEmpty()) continue
                     if (trimmed.startsWith("#EXTINF:")) {
                         currentGroup = if (trimmed.contains("group-title=\"")) {
-                            trimmed.substringAfter("group-title=\"").substringBefore("\"")
+                            trimmed.substringAfter("group-title=\"").substringBefore("\"").ifBlank { "General" }
                         } else {
                             "General"
                         }
-                        currentTitle = trimmed.substringAfter(",").trim()
+                        currentTitle = extractExtInfTitle(trimmed)
                         if (currentTitle.isEmpty()) currentTitle = "Stream ${itemsList.size + 1}"
+                        currentUa = ""
+                        currentRef = ""
+                    } else if (trimmed.startsWith("#EXTGRP:", ignoreCase = true)) {
+                        val grp = trimmed.substringAfter(":").trim()
+                        if (grp.isNotEmpty()) currentGroup = grp
+                    } else if (trimmed.startsWith("#EXTVLCOPT:", ignoreCase = true)) {
+                        val opt = trimmed.substringAfter(":").trim()
+                        when {
+                            opt.startsWith("http-user-agent=", ignoreCase = true) ->
+                                currentUa = opt.substringAfter("=").trim()
+                            opt.startsWith("http-referrer=", ignoreCase = true) ||
+                                opt.startsWith("http-referer=", ignoreCase = true) ->
+                                currentRef = opt.substringAfter("=").trim()
+                        }
                     } else if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
                         val titleToUse = if (currentTitle.isNotEmpty()) currentTitle else "Stream ${itemsList.size + 1}"
-                        itemsList.add(Triple(titleToUse, trimmed, currentGroup))
+                        itemsList.add(IptvItem(titleToUse, trimmed, currentGroup, currentUa, currentRef))
                         currentTitle = ""
+                        currentUa = ""
+                        currentRef = ""
                     }
                 }
 
@@ -454,7 +590,13 @@ class LocalHttpServer(
             }
         }
 
-        val htmlContent = cachedIptvHtml ?: "<html><body style='background:#12121c;color:white;font-family:sans-serif;padding:20dp;'><h2>IPTV Playlist Loading Failed</h2><p>Could not load the IPTV playlist. Please check your internet connection and try again.</p></body></html>"
+        val htmlContent = cachedIptvHtml ?: """
+            <html><body style='background:#12121c;color:white;font-family:sans-serif;padding:24px;text-align:center;'>
+            <h2 style='color:#ff3b47;margin-bottom:10px;'>IPTV Playlist Loading Failed</h2>
+            <p style='color:#aaa;margin-bottom:20px;'>Could not load iptv.org.ua playlist. Please check your internet connection and try again.</p>
+            <a href='/iptv?refresh=1' style='display:inline-block;background:#ff3b47;color:white;padding:12px 24px;border-radius:10px;text-decoration:none;font-weight:bold;'>🔄 Retry Loading</a>
+            </body></html>
+        """.trimIndent()
         val htmlBytes = htmlContent.toByteArray(Charsets.UTF_8)
         val res = newFixedLengthResponse(
             Response.Status.OK,
@@ -466,14 +608,16 @@ class LocalHttpServer(
         return res
     }
 
-    private fun generateIptvHtml(items: List<Triple<String, String, String>>): String {
+    private fun generateIptvHtml(items: List<IptvItem>): String {
         val jsonArray = org.json.JSONArray()
         for ((index, item) in items.withIndex()) {
             val obj = org.json.JSONObject()
             obj.put("id", index)
-            obj.put("title", item.first)
-            obj.put("url", item.second)
-            obj.put("group", item.third)
+            obj.put("title", item.title)
+            obj.put("url", item.url)
+            obj.put("group", item.group)
+            if (item.ua.isNotEmpty()) obj.put("ua", item.ua)
+            if (item.ref.isNotEmpty()) obj.put("ref", item.ref)
             jsonArray.put(obj)
         }
         val jsonString = jsonArray.toString()
@@ -487,29 +631,42 @@ class LocalHttpServer(
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body { background-color: #0e0e17; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 12px; }
-        .header { text-align: center; padding: 12px 0 16px; border-bottom: 1px solid #1a1a2e; margin-bottom: 16px; }
-        .title { font-size: 22px; font-weight: 800; color: #ff3b47; margin-bottom: 4px; display: flex; align-items: center; justify-content: center; gap: 8px; }
-        .subtitle { font-size: 13px; color: #8a8aa3; }
-        .search-box { width: 100%; padding: 12px 16px; border-radius: 12px; border: 1px solid #2a2a40; background: #1a1a2e; color: #fff; font-size: 15px; outline: none; margin-bottom: 16px; }
-        .search-box:focus { border-color: #ff3b47; }
-        .count-badge { font-size: 12px; color: #00f2fe; margin-bottom: 12px; display: inline-block; font-weight: 600; }
+        .header { text-align: center; padding: 10px 0 14px; border-bottom: 1px solid #1a1a2e; margin-bottom: 12px; }
+        .title { font-size: 20px; font-weight: 800; color: #ff3b47; margin-bottom: 4px; display: flex; align-items: center; justify-content: center; gap: 8px; }
+        .subtitle { font-size: 12px; color: #8a8aa3; }
+        .controls { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+        .search-box, .group-select { width: 100%; padding: 11px 14px; border-radius: 12px; border: 1px solid #2a2a40; background: #1a1a2e; color: #fff; font-size: 14px; outline: none; }
+        .search-box:focus, .group-select:focus { border-color: #ff3b47; }
+        .top-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+        .count-badge { font-size: 12px; color: #00f2fe; font-weight: 600; }
+        .refresh-link { font-size: 12px; color: #ff3b47; text-decoration: none; font-weight: 700; padding: 4px 10px; border-radius: 8px; background: #1a1a2e; }
         .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; }
-        .card { background: #181828; border-radius: 12px; padding: 12px 14px; border: 1px solid #252538; display: flex; flex-direction: column; justify-content: space-between; transition: transform 0.15s ease; }
-        .card:active { transform: scale(0.98); }
+        .card { background: #181828; border-radius: 12px; padding: 12px 14px; border: 1px solid #252538; display: flex; flex-direction: column; justify-content: space-between; }
         .card-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
         .card-title { font-size: 14px; font-weight: 600; color: #e2e2ee; word-break: break-word; line-height: 1.3; }
-        .card-group { font-size: 10px; background: #2b2b45; color: #00f2fe; padding: 3px 6px; border-radius: 6px; text-transform: uppercase; font-weight: 700; white-space: nowrap; }
-        .play-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; background: #ff3b47; color: #ffffff; text-decoration: none; padding: 8px 12px; border-radius: 8px; font-size: 13px; font-weight: 700; margin-top: 6px; border: none; cursor: pointer; }
-        .play-btn:hover { background: #e02d38; }
+        .card-group { font-size: 10px; background: #2b2b45; color: #00f2fe; padding: 3px 6px; border-radius: 6px; text-transform: uppercase; font-weight: 700; white-space: nowrap; max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
+        .btn-row { display: flex; gap: 8px; margin-top: 6px; }
+        .cast-btn { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; background: #ff3b47; color: #ffffff; padding: 9px 10px; border-radius: 8px; font-size: 13px; font-weight: 700; border: none; cursor: pointer; }
+        .cast-btn:active { background: #c92530; }
+        .play-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; background: #26263f; color: #00f2fe; padding: 9px 12px; border-radius: 8px; font-size: 13px; font-weight: 700; border: 1px solid #35355a; cursor: pointer; }
+        .play-btn:active { background: #323254; }
     </style>
 </head>
 <body>
     <div class="header">
-        <div class="title">📺 IPTV Streams & Movies</div>
-        <div class="subtitle">Tap any stream to load & cast directly to your Smart TV</div>
+        <div class="title">📺 IPTV Channels & Movies</div>
+        <div class="subtitle">Tap "Cast to TV" to stream directly to LG webOS or Android TV</div>
     </div>
-    <input type="text" id="searchInput" class="search-box" placeholder="🔍 Search channels, movies, series..." oninput="filterChannels()">
-    <div class="count-badge" id="countBadge">Loading channels...</div>
+    <div class="controls">
+        <input type="text" id="searchInput" class="search-box" placeholder="🔍 Search channels, countries, movies..." oninput="filterChannels()">
+        <select id="groupFilter" class="group-select" onchange="filterChannels()">
+            <option value="">All Categories</option>
+        </select>
+    </div>
+    <div class="top-row">
+        <div class="count-badge" id="countBadge">Loading channels...</div>
+        <a href="/iptv?refresh=1" class="refresh-link">↻ Reload List</a>
+    </div>
     <div class="grid" id="channelGrid"></div>
 
     <script>
@@ -523,15 +680,31 @@ class LocalHttpServer(
         const grid = document.getElementById('channelGrid');
         const countBadge = document.getElementById('countBadge');
         const searchInput = document.getElementById('searchInput');
+        const groupFilter = document.getElementById('groupFilter');
+
+        function populateGroups() {
+            const counts = {};
+            for (let i = 0; i < channels.length; i++) {
+                const g = channels[i].group || 'General';
+                counts[g] = (counts[g] || 0) + 1;
+            }
+            const optAll = document.createElement('option');
+            optAll.value = '';
+            optAll.textContent = 'All Categories (' + channels.length + ')';
+            groupFilter.innerHTML = '';
+            groupFilter.appendChild(optAll);
+
+            Object.keys(counts).forEach(function(g) {
+                const opt = document.createElement('option');
+                opt.value = g;
+                opt.textContent = g + ' (' + counts[g] + ')';
+                groupFilter.appendChild(opt);
+            });
+        }
 
         function escapeHtml(str) {
             if (!str) return '';
             return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-        }
-
-        function escapeJs(str) {
-            if (!str) return '';
-            return String(str).replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '\\"');
         }
 
         function renderList(items) {
@@ -540,46 +713,355 @@ class LocalHttpServer(
                 grid.innerHTML = '<div style="color:#8a8aa3; padding:20px; text-align:center;">No matching streams found</div>';
                 return;
             }
-            countBadge.innerText = 'Showing ' + items.length + ' channels & streams';
-            grid.innerHTML = items.map(function(ch) {
+            const totalMatched = items.length;
+            const visible = items.slice(0, 300);
+            countBadge.innerText = totalMatched > 300
+                ? 'Showing 300 of ' + totalMatched + ' channels (refine search or category)'
+                : 'Showing ' + totalMatched + ' channels & streams';
+
+            grid.innerHTML = visible.map(function(ch) {
                 return '<div class="card" id="card-' + ch.id + '">' +
                     '<div class="card-header">' +
                         '<div class="card-title">' + escapeHtml(ch.title) + '</div>' +
                         '<div class="card-group">' + escapeHtml(ch.group) + '</div>' +
                     '</div>' +
                     '<div id="player-box-' + ch.id + '"></div>' +
-                    '<button class="play-btn" onclick="playAndCast(' + ch.id + ', \'' + escapeJs(ch.url) + '\', \'' + escapeJs(ch.title) + '\')">▶ Play & Cast Stream</button>' +
+                    '<div class="btn-row">' +
+                        '<button class="cast-btn" onclick="castDirectById(' + ch.id + ')">📺 Cast to TV</button>' +
+                        '<button class="play-btn" onclick="previewById(' + ch.id + ')">▶ Preview</button>' +
+                    '</div>' +
                 '</div>';
             }).join('');
         }
 
-        function playAndCast(id, url, title) {
-            if (window.AndroidMediaSniffer) {
-                window.AndroidMediaSniffer.onVideoFound(url, title);
+        function castDirectById(id) {
+            const ch = channels[id];
+            if (!ch) return;
+            if (window.AndroidMediaSniffer && window.AndroidMediaSniffer.castDirectly) {
+                window.AndroidMediaSniffer.castDirectly(ch.url, ch.title, ch.ua || '', ch.ref || '');
+            } else if (window.AndroidMediaSniffer) {
+                window.AndroidMediaSniffer.onVideoFound(ch.url, ch.title);
             }
-            const playerBox = document.getElementById('player-box-' + id);
+        }
+
+        function previewById(id) {
+            const ch = channels[id];
+            if (!ch) return;
+            if (window.AndroidMediaSniffer) {
+                if (window.AndroidMediaSniffer.onIptvStreamFound) {
+                    window.AndroidMediaSniffer.onIptvStreamFound(ch.url, ch.title, ch.ua || '', ch.ref || '');
+                } else {
+                    window.AndroidMediaSniffer.onVideoFound(ch.url, ch.title);
+                }
+            }
+            const playerBox = document.getElementById('player-box-' + ch.id);
             if (playerBox) {
-                playerBox.innerHTML = '<video controls autoplay style="width:100%; border-radius:8px; margin:8px 0; background:#000;" src="' + url + '"></video>';
+                playerBox.innerHTML = '<video controls autoplay style="width:100%; border-radius:8px; margin:8px 0; background:#000;" src="' + escapeHtml(ch.url) + '"></video>';
             }
         }
 
         function filterChannels() {
             const query = searchInput.value.toLowerCase().trim();
-            if (!query) {
-                renderList(channels.slice(0, 300));
-                return;
-            }
+            const selectedGroup = groupFilter.value;
             const filtered = channels.filter(function(ch) {
+                const matchGroup = !selectedGroup || ch.group === selectedGroup;
+                if (!matchGroup) return false;
+                if (!query) return true;
                 return (ch.title && ch.title.toLowerCase().indexOf(query) !== -1) ||
                        (ch.group && ch.group.toLowerCase().indexOf(query) !== -1);
             });
-            renderList(filtered.slice(0, 300));
+            renderList(filtered);
         }
 
-        // Initial render
-        renderList(channels.slice(0, 300));
+        populateGroups();
+        renderList(channels);
     </script>
 </body>
 </html>"""
+    }
+
+    private fun serveAssetJs(assetName: String): Response {
+        return try {
+            val stream = context.assets.open(assetName)
+            val bytes = stream.readBytes()
+            stream.close()
+            newFixedLengthResponse(
+                Response.Status.OK,
+                "application/javascript; charset=utf-8",
+                bytes.inputStream(),
+                bytes.size.toLong()
+            ).apply {
+                addHeader("Access-Control-Allow-Origin", "*")
+                addHeader("Cache-Control", "max-age=3600")
+            }
+        } catch (e: Exception) {
+            newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Asset not found")
+        }
+    }
+
+    private fun serveTvPlayerState(): Response {
+        val obj = org.json.JSONObject().apply {
+            put("sid", tvPlayerSid)
+            put("src", tvPlayerSrc)
+            put("title", tvPlayerTitle)
+            put("type", tvPlayerMediaType)
+            put("command", tvPlayerCommand)
+        }
+        val body = obj.toString()
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        return newFixedLengthResponse(
+            Response.Status.OK,
+            "application/json; charset=utf-8",
+            bytes.inputStream(),
+            bytes.size.toLong()
+        ).apply {
+            addHeader("Access-Control-Allow-Origin", "*")
+            addHeader("Cache-Control", "no-store, no-cache")
+        }
+    }
+
+    private fun serveTvPlayer(session: IHTTPSession): Response {
+        val params = parseQueryParams(session.queryParameterString)
+        val initialSid = params["sid"]?.toLongOrNull() ?: tvPlayerSid
+        val initialSrc = params["src"]?.takeIf { it.isNotBlank() } ?: tvPlayerSrc
+        val initialTitle = params["title"]?.takeIf { it.isNotBlank() } ?: tvPlayerTitle.ifBlank { "Simple Cast" }
+        val initialType = params["type"]?.takeIf { it.isNotBlank() } ?: tvPlayerMediaType
+
+        val initialStateJson = org.json.JSONObject().apply {
+            put("sid", initialSid)
+            put("src", initialSrc)
+            put("title", initialTitle)
+            put("type", initialType)
+            put("command", tvPlayerCommand)
+        }.toString()
+
+        val html = """<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Simple Cast TV Player</title>
+    <script src="/assets/hls.min.js"></script>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        html, body { width: 100%; height: 100%; background: #000; color: #fff; font-family: sans-serif; overflow: hidden; }
+        #video { width: 100vw; height: 100vh; object-fit: contain; background: #000; display: block; }
+        #photo { width: 100vw; height: 100vh; object-fit: contain; background: #000; display: none; }
+        #hud {
+            position: fixed; top: 0; left: 0; right: 0; padding: 24px 36px;
+            background: linear-gradient(180deg, rgba(0,0,0,0.85) 0%, rgba(0,0,0,0) 100%);
+            display: flex; align-items: center; justify-content: space-between;
+            transition: opacity 0.4s ease; pointer-events: none; z-index: 20;
+        }
+        #hud.hidden { opacity: 0; }
+        .badge { background: #ff3b47; color: #fff; font-size: 14px; font-weight: 700; padding: 6px 14px; border-radius: 20px; }
+        #titleText { font-size: 26px; font-weight: 700; text-shadow: 0 2px 8px rgba(0,0,0,0.8); max-width: 75vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        #statusBox {
+            position: fixed; bottom: 48px; left: 50%; transform: translateX(-50%);
+            background: rgba(20, 20, 34, 0.9); border: 1px solid #353555; color: #fff;
+            padding: 14px 24px; border-radius: 14px; font-size: 18px; display: none; z-index: 30; text-align: center;
+        }
+        #unmuteBtn {
+            position: fixed; bottom: 48px; right: 48px; background: #ff3b47; color: #fff;
+            border: none; border-radius: 12px; padding: 14px 22px; font-size: 18px; font-weight: 700;
+            cursor: pointer; display: none; z-index: 40;
+        }
+    </style>
+</head>
+<body>
+    <div id="hud">
+        <div id="titleText">Simple Cast</div>
+        <div class="badge" id="statusBadge">LIVE</div>
+    </div>
+    <video id="video" autoplay playsinline controls></video>
+    <img id="photo" alt="Cast Photo" />
+    <div id="statusBox"></div>
+    <button id="unmuteBtn" onclick="unmuteVideo()">🔇 Press OK / Click to Unmute</button>
+
+    <script>
+        const video = document.getElementById('video');
+        const photo = document.getElementById('photo');
+        const hud = document.getElementById('hud');
+        const titleText = document.getElementById('titleText');
+        const statusBadge = document.getElementById('statusBadge');
+        const statusBox = document.getElementById('statusBox');
+        const unmuteBtn = document.getElementById('unmuteBtn');
+
+        let hls = null;
+        let currentSid = -1;
+        let currentCommand = 'play';
+        let hudTimer = null;
+
+        function showHud(text, badge) {
+            if (text) titleText.textContent = text;
+            if (badge) statusBadge.textContent = badge;
+            hud.classList.remove('hidden');
+            clearTimeout(hudTimer);
+            hudTimer = setTimeout(() => hud.classList.add('hidden'), 4500);
+        }
+
+        function showStatus(msg) {
+            if (!msg) {
+                statusBox.style.display = 'none';
+                return;
+            }
+            statusBox.textContent = msg;
+            statusBox.style.display = 'block';
+        }
+
+        function unmuteVideo() {
+            video.muted = false;
+            video.play().catch(() => {});
+            unmuteBtn.style.display = 'none';
+        }
+
+        function tryPlay() {
+            const p = video.play();
+            if (p && p.catch) {
+                p.catch(function() {
+                    video.muted = true;
+                    video.play().catch(() => {});
+                    unmuteBtn.style.display = 'block';
+                });
+            }
+        }
+
+        function destroyHls() {
+            if (hls) {
+                try { hls.destroy(); } catch(e) {}
+                hls = null;
+            }
+        }
+
+        function loadMedia(state) {
+            currentSid = state.sid;
+            currentCommand = state.command || 'play';
+            showHud(state.title || 'Simple Cast', state.type === 'image' ? 'PHOTO' : 'CAST');
+            showStatus('');
+            unmuteBtn.style.display = 'none';
+
+            if (!state.src) {
+                showStatus('Waiting for stream from phone...');
+                return;
+            }
+
+            if (state.type === 'image') {
+                destroyHls();
+                video.pause();
+                video.removeAttribute('src');
+                video.style.display = 'none';
+                photo.style.display = 'block';
+                photo.src = state.src;
+                return;
+            }
+
+            photo.style.display = 'none';
+            video.style.display = 'block';
+
+            const useHls = state.type === 'hls' && typeof Hls !== 'undefined' && Hls.isSupported();
+            destroyHls();
+
+            if (useHls) {
+                hls = new Hls({
+                    enableWorker: true,
+                    lowLatencyMode: false,
+                    manifestLoadingTimeOut: 15000,
+                    levelLoadingTimeOut: 15000,
+                    fragLoadingTimeOut: 20000
+                });
+                let retriedNetwork = false;
+                hls.loadSource(state.src);
+                hls.attachMedia(video);
+                hls.on(Hls.Events.MANIFEST_PARSED, function() {
+                    showStatus('');
+                    tryPlay();
+                });
+                hls.on(Hls.Events.ERROR, function(event, data) {
+                    if (!data.fatal) return;
+                    if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !retriedNetwork) {
+                        retriedNetwork = true;
+                        hls.startLoad();
+                    } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                        hls.recoverMediaError();
+                    } else {
+                        // Fallback to native HTML5 video (handles non-HLS streams cleanly)
+                        destroyHls();
+                        video.src = state.src;
+                        tryPlay();
+                    }
+                });
+            } else {
+                video.src = state.src;
+                tryPlay();
+            }
+        }
+
+        video.addEventListener('playing', () => showStatus(''));
+        video.addEventListener('waiting', () => showStatus('Buffering stream...'));
+        video.addEventListener('error', () => showStatus('Stream unavailable or unsupported format'));
+
+        document.addEventListener('keydown', function(e) {
+            showHud();
+            if (video.muted) unmuteVideo();
+            if (e.key === 'Enter' || e.key === ' ' || e.keyCode === 13 || e.keyCode === 415 || e.keyCode === 19) {
+                if (video.paused) video.play().catch(() => {}); else video.pause();
+            }
+        });
+        document.addEventListener('mousemove', () => showHud());
+        document.addEventListener('click', () => {
+            showHud();
+            if (video.muted) unmuteVideo();
+        });
+
+        function applyCommand(cmd) {
+            if (cmd === currentCommand) return;
+            currentCommand = cmd;
+            if (cmd === 'pause') {
+                video.pause();
+                showHud(null, 'PAUSED');
+            } else if (cmd === 'play') {
+                tryPlay();
+                showHud(null, 'PLAYING');
+            } else if (cmd === 'stop') {
+                destroyHls();
+                video.pause();
+                video.removeAttribute('src');
+                video.load();
+                showHud(null, 'STOPPED');
+                showStatus('Playback stopped');
+            }
+        }
+
+        // Start initial stream immediately
+        const initialState = $initialStateJson;
+        loadMedia(initialState);
+
+        // Poll for channel switches & play/pause/stop commands from phone
+        setInterval(function() {
+            fetch('/tvplayer/state', { cache: 'no-store' })
+                .then(r => r.json())
+                .then(state => {
+                    if (state.sid !== currentSid && state.sid > 0) {
+                        loadMedia(state);
+                    } else if (state.command) {
+                        applyCommand(state.command);
+                    }
+                })
+                .catch(() => {});
+        }, 1500);
+    </script>
+</body>
+</html>"""
+
+        val bytes = html.toByteArray(Charsets.UTF_8)
+        return newFixedLengthResponse(
+            Response.Status.OK,
+            "text/html; charset=utf-8",
+            bytes.inputStream(),
+            bytes.size.toLong()
+        ).apply {
+            addHeader("Cache-Control", "no-store, no-cache")
+            addHeader("Access-Control-Allow-Origin", "*")
+        }
     }
 }
